@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>夜航灯塔 Lighthouse Run</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#060d1f; }
+  #wrap { position:fixed; inset:0; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+  canvas { display:block; width:100%; height:100%; touch-action:none; -webkit-user-select:none; user-select:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W*DPR); cv.height = Math.round(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+const TAU = Math.PI*2;
+const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+let seed = 20261221;
+function rnd(){ seed=(seed*1103515245+12345)&0x7fffffff; return seed/0x7fffffff; }
+
+const stars=[]; for(let i=0;i<160;i++) stars.push({x:Math.random(),y:Math.random()*0.55,r:Math.random()*1.4+0.3,p:Math.random()*TAU});
+let best=0; try{ best=+localStorage.getItem('lighthouse-best')||0; }catch(e){}
+
+const S = {
+  mode:'ready', t:0, score:0, combo:0, chains:0, best:best,
+  plane:{x:0,y:0.52,vx:0,vy:0,tilt:0}, // x:-1..1, y:0(top)..1
+  hold:false, left:false, right:false,
+  rings:[], parts:[], spawnT:0, pairId:0, chainUntil:0, chainPair:-1,
+  wind:0, windTarget:0, windPhase:0, windWarn:0, speed:1, flash:0, msg:'', msgT:0, deadT:0, dist:0
+};
+function reset(){
+  S.mode='flying'; S.t=0; S.score=0; S.combo=0; S.chains=0; S.dist=0;
+  S.plane={x:0,y:0.52,vx:0,vy:0,tilt:0};
+  S.rings=[]; S.parts=[]; S.spawnT=0.4; S.pairId=0; S.chainUntil=0; S.chainPair=-1;
+  S.wind=0; S.windTarget=0; S.windPhase=2.5; S.windWarn=0; S.speed=1; S.flash=0; S.msg=''; S.msgT=0;
+  spawnPair(true);
+}
+function spawnPair(first){
+  const id=++S.pairId;
+  const gx = first?0:clamp(S.plane.x+(rnd()-0.5)*1.1,-0.72,0.72);
+  const gy = first?0.5:clamp(0.5+(rnd()-0.5)*0.55,0.24,0.76);
+  const r = first?0.30:clamp(0.26-S.t*0.0016,0.145,0.26);
+  S.rings.push({id:id,kind:'gold',x:gx,y:gy,z:1,r:r,hit:false,missed:false});
+  const cx = clamp(gx+(rnd()-0.5)*0.9,-0.75,0.75);
+  const cy = clamp(gy+(rnd()-0.5)*0.45,0.22,0.78);
+  S.rings.push({id:id,kind:'cyan',x:cx,y:cy,z:1.55,r:r*0.92,hit:false,missed:false});
+}
+function burst(x,y,color,n){
+  for(let i=0;i<(REDUCED?Math.ceil(n/4):n);i++){ const a=Math.random()*TAU, sp=40+Math.random()*160;
+    S.parts.push({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-30,life:0.7+Math.random()*0.5,t:0,color:color,r:1.5+Math.random()*2.5}); }
+}
+function die(reason){
+  if(S.mode!=='flying') return;
+  S.mode='over'; S.deadT=0; S.msg=reason;
+  burst(W/2+S.plane.x*W*0.34, H*S.plane.y, '#ffb35c', 46);
+  if(S.score>S.best){ S.best=S.score; try{ localStorage.setItem('lighthouse-best',String(S.best)); }catch(e){} }
+}
+function update(dt){
+  S.t+=dt;
+  // lighthouse beam sweep flash
+  const beam = Math.sin(S.t*0.55);
+  S.flash = Math.max(0, S.flash-dt*1.4);
+  if(S.mode==='flying' && Math.abs(beam - S.plane.x*0.8) < 0.06 && S.flash<=0.02) S.flash=0.55;
+  S.msgT=Math.max(0,S.msgT-dt);
+  for(const p of S.parts){ p.t+=dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=260*dt; }
+  S.parts=S.parts.filter(p=>p.t<p.life);
+  if(S.mode==='over'){ S.deadT+=dt; return; }
+  if(S.mode!=='flying') return;
+
+  S.speed = 1 + Math.min(0.85, S.t*0.016);
+  S.dist += dt*S.speed*38;
+
+  // wind cycle: calm -> warn 0.8s -> gust -> calm
+  S.windPhase-=dt;
+  const gustMax = clamp(0.25+S.t*0.012,0.25,0.85);
+  if(S.windPhase<=0){
+    if(S.windTarget===0 && S.windWarn===0){ S.windWarn=0.8; S.windNext=(rnd()<0.5?-1:1)*gustMax*(0.6+rnd()*0.6); S.windPhase=0.8; }
+    else if(S.windWarn>0){ S.windWarn=0; S.windTarget=S.windNext||0; S.windPhase=1.6+rnd()*1.2; }
+    else { S.windTarget=0; S.windPhase=2.2+rnd()*2.4; }
+  }
+  S.wind = lerp(S.wind, S.windTarget, Math.min(1,dt*2.2));
+
+  const p=S.plane;
+  const steer=(S.right?1:0)-(S.left?1:0);
+  p.vx += (steer*2.6 + S.wind*1.15 - p.vx*2.4)*dt;
+  p.x = clamp(p.x + p.vx*dt, -0.92, 0.92);
+  const targetVy = S.hold?0.62:-0.55;
+  p.vy = lerp(p.vy, targetVy, 1-Math.exp(-7*dt));
+  p.y += p.vy*dt*0.62;
+  p.tilt = lerp(p.tilt, clamp(p.vx*0.42+steer*0.2,-0.7,0.7)+p.vy*0.36, 1-Math.exp(-9*dt));
+  if(p.y>0.94){ p.y=0.94; die('坠入夜海'); return; }
+  if(p.y<0.08){ p.y=0.08; p.vy=0; }
+
+  S.spawnT-=dt;
+  const activeGold = S.rings.some(r=>r.kind==='gold'&&!r.hit&&!r.missed);
+  if(!activeGold && S.spawnT<=0){ spawnPair(false); S.spawnT=0.5; }
+
+  for(const r of S.rings){
+    if(r.hit||r.missed) continue;
+    const prevZ=r.z;
+    r.z -= dt*0.34*S.speed;
+    if(prevZ>0 && r.z<=0){
+      const dx=p.x-r.x, dy=(p.y-r.y)*1.15;
+      const d=Math.sqrt(dx*dx+dy*dy);
+      const sx=W/2+r.x*W*0.34, sy=H*r.y;
+      if(d<r.r){
+        r.hit=true;
+        if(r.kind==='gold'){
+          S.score+=100; S.chainPair=r.id; S.chainUntil=S.t+2.2;
+          S.msg='金环 +100 · 青环限时连穿!'; S.msgT=1.4;
+          burst(sx,sy,'#ffd166',26);
+        }else{
+          if(S.chainPair===r.id && S.t<=S.chainUntil){
+            S.combo++; S.chains++; S.score+=200+50*S.combo;
+            S.msg='双环连穿! +'+(200+50*S.combo)+' 连击 x'+S.combo; S.msgT=1.6;
+            burst(sx,sy,'#4de3ff',40);
+          }else{
+            S.score+=60; S.msg='青环 +60'; S.msgT=1.1; burst(sx,sy,'#4de3ff',20);
+          }
+          S.chainPair=-1;
+        }
+      }else{
+        r.missed=true;
+        if(r.kind==='gold'){ die('漏掉金环 · 失速'); return; }
+        if(S.chainPair===r.id){ S.combo=0; S.chainPair=-1; S.msg='连穿断了'; S.msgT=1.1; }
+      }
+    }
+  }
+  S.rings=S.rings.filter(r=>!r.hit&&!r.missed);
+  if(S.chainPair>=0 && S.t>S.chainUntil){ S.combo=0; S.chainPair=-1; }
+}
+function proj(x,y,z){
+  const s=1/(0.25+z*1.9);
+  // Settle on the actual crossing point instead of projecting past it.
+  return { x: W/2 + x*W*0.34*Math.min(1,s*1.55), y: H*0.46 + (y-0.46)*H*Math.min(1,s*1.25), s:s };
+}
+function draw(){
+  const horizon=H*0.46;
+  const sky=ctx.createLinearGradient(0,0,0,horizon);
+  sky.addColorStop(0,'#050b1e'); sky.addColorStop(0.6,'#0a1a3a'); sky.addColorStop(1,'#14304f');
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,horizon+1);
+  for(const st of stars){
+    const tw=0.45+0.55*Math.abs(Math.sin(S.t*1.3+st.p));
+    ctx.globalAlpha=tw; ctx.fillStyle='#dbe9ff';
+    ctx.beginPath(); ctx.arc(st.x*W, st.y*H, st.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // moon
+  const mx=W*0.8,my=H*0.13,mr=Math.min(W,H)*0.045;
+  const mg=ctx.createRadialGradient(mx,my,mr*0.4,mx,my,mr*3.2);
+  mg.addColorStop(0,'rgba(240,246,255,0.85)'); mg.addColorStop(0.25,'rgba(190,214,255,0.28)'); mg.addColorStop(1,'rgba(190,214,255,0)');
+  ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,mr*3.2,0,TAU); ctx.fill();
+  ctx.fillStyle='#eef4ff'; ctx.beginPath(); ctx.arc(mx,my,mr,0,TAU); ctx.fill();
+  ctx.fillStyle='rgba(180,198,226,0.5)';
+  ctx.beginPath(); ctx.arc(mx-mr*0.3,my-mr*0.15,mr*0.18,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx+mr*0.25,my+mr*0.3,mr*0.13,0,TAU); ctx.fill();
+
+  // distant headland + lighthouse (left)
+  ctx.fillStyle='#0a1830';
+  ctx.beginPath(); ctx.moveTo(0,horizon);
+  ctx.lineTo(0,horizon-H*0.05); ctx.quadraticCurveTo(W*0.14,horizon-H*0.10,W*0.30,horizon-H*0.035);
+  ctx.quadraticCurveTo(W*0.42,horizon-H*0.015,W*0.55,horizon); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#081426';
+  ctx.beginPath(); ctx.moveTo(W,horizon); ctx.lineTo(W,horizon-H*0.035);
+  ctx.quadraticCurveTo(W*0.86,horizon-H*0.07,W*0.72,horizon); ctx.closePath(); ctx.fill();
+  const lx=W*0.16, ly=horizon+2, lh=H*0.20, lw=Math.max(20,W*0.052);
+  // beam
+  const beamA = Math.sin(S.t*0.55)*0.85;
+  const bx=lx+Math.sin(beamA)*W*0.95, by=ly-lh+Math.cos(beamA)*H*0.10;
+  const bg=ctx.createLinearGradient(lx,ly-lh,bx,by);
+  bg.addColorStop(0,'rgba(255,214,120,0.34)'); bg.addColorStop(1,'rgba(255,214,120,0)');
+  ctx.fillStyle=bg; ctx.beginPath();
+  ctx.moveTo(lx,ly-lh); ctx.lineTo(bx,by-H*0.075); ctx.lineTo(bx,by+H*0.075); ctx.closePath(); ctx.fill();
+  // tower stripes
+  for(let i=0;i<5;i++){
+    ctx.fillStyle=i%2?'#c8452c':'#e8e2d4';
+    const yy=ly-lh+lh*i/5, ww=lw*(1-i*0.07);
+    ctx.fillRect(lx-ww/2, yy, ww, lh/5+1);
+  }
+  ctx.fillStyle='#1b2436'; ctx.fillRect(lx-lw*0.62, ly-lh-H*0.028, lw*1.24, H*0.028);
+  const lamp=ctx.createRadialGradient(lx,ly-lh-H*0.014,1,lx,ly-lh-H*0.014,lw*1.7);
+  lamp.addColorStop(0,'rgba(255,226,150,0.95)'); lamp.addColorStop(1,'rgba(255,226,150,0)');
+  ctx.fillStyle=lamp; ctx.beginPath(); ctx.arc(lx,ly-lh-H*0.014,lw*1.7,0,TAU); ctx.fill();
+  ctx.fillStyle='#ffe9a8'; ctx.beginPath(); ctx.arc(lx,ly-lh-H*0.014,lw*0.30,0,TAU); ctx.fill();
+
+  // sea
+  const sea=ctx.createLinearGradient(0,horizon,0,H);
+  sea.addColorStop(0,'#0d2c47'); sea.addColorStop(0.35,'#082138'); sea.addColorStop(1,'#04101f');
+  ctx.fillStyle=sea; ctx.fillRect(0,horizon,W,H-horizon);
+  // moon glitter path
+  for(let i=0;i<46;i++){
+    const yy=horizon+((i*37+S.dist*2.2)%(H-horizon));
+    const f=(yy-horizon)/(H-horizon);
+    const xx=mx+(Math.sin(i*12.9+S.t*2)*W*0.035)*(0.4+f);
+    ctx.globalAlpha=0.10+0.35*f*(0.5+0.5*Math.sin(S.t*3+i));
+    ctx.fillStyle='#bcd6ff';
+    ctx.fillRect(xx-W*0.02*(0.3+f), yy, W*0.04*(0.3+f), 2);
+  }
+  ctx.globalAlpha=1;
+  // perspective grid on sea
+  ctx.strokeStyle='rgba(90,170,220,0.20)'; ctx.lineWidth=1;
+  for(let i=-6;i<=6;i++){
+    ctx.beginPath(); ctx.moveTo(W/2+i*W*0.045,horizon); ctx.lineTo(W/2+i*W*0.30,H); ctx.stroke();
+  }
+  for(let i=0;i<9;i++){
+    const f=((i/9)+(S.dist*0.004)%(1/9));
+    const yy=horizon+Math.pow(f,1.7)*(H-horizon);
+    ctx.globalAlpha=0.25+0.5*f;
+    ctx.beginPath(); ctx.moveTo(0,yy); ctx.lineTo(W,yy); ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+  // reef rocks
+  ctx.fillStyle='#060f1e';
+  for(let i=0;i<5;i++){
+    const f=((i*0.23+S.dist*0.0022)%1);
+    const rx=W*(0.08+((i*53)%80)/100), ry=horizon+Math.pow(f,1.6)*(H-horizon)*0.92, rw=W*0.05*(0.3+f);
+    ctx.beginPath(); ctx.moveTo(rx-rw,ry); ctx.lineTo(rx-rw*0.3,ry-rw*0.55); ctx.lineTo(rx+rw*0.5,ry-rw*0.35); ctx.lineTo(rx+rw,ry); ctx.closePath(); ctx.fill();
+  }
+
+  // rings far -> near
+  const sorted=[...S.rings].sort((a,b)=>b.z-a.z);
+  for(const r of sorted){
+    if(r.hit||r.missed||r.z<0) continue;
+    const c=proj(r.x,r.y,r.z);
+    const rad=r.r*Math.min(H*0.62,W*0.41)*Math.min(c.s,1.7);
+    const gold=r.kind==='gold';
+    const col=gold?'255,209,102':'77,227,255';
+    const pulse=REDUCED?1:1+Math.sin(S.t*5+r.id)*0.035;
+    ctx.globalAlpha=clamp(r.z/0.27,0.08,1);
+    ctx.strokeStyle='rgba('+col+',0.22)'; ctx.lineWidth=Math.max(2,rad*0.17);
+    ctx.beginPath(); ctx.arc(c.x,c.y,rad*pulse,0,TAU); ctx.stroke();
+    ctx.strokeStyle='rgba('+col+',0.95)'; ctx.lineWidth=Math.max(2,rad*0.075);
+    ctx.beginPath(); ctx.arc(c.x,c.y,rad*pulse,0,TAU); ctx.stroke();
+    ctx.strokeStyle='rgba(255,255,255,0.75)'; ctx.lineWidth=Math.max(1,rad*0.035);
+    ctx.beginPath(); ctx.arc(c.x,c.y,rad*pulse*0.93,0,TAU); ctx.stroke();
+    if(rad>16 && rad<H*0.20){
+      ctx.fillStyle='rgba('+col+',0.95)';
+      ctx.font='700 '+clamp(rad*0.34,12,18)+'px system-ui,sans-serif';
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(gold?'金':'青', c.x, c.y-rad-12);
+    }
+    ctx.globalAlpha=1;
+  }
+
+  // plane
+  const p=S.plane;
+  const px=W/2+p.x*W*0.34, py=H*p.y, ps=Math.min(W,520,H*0.88)/300;
+  ctx.save(); ctx.translate(px,py); ctx.rotate(p.tilt*0.55); ctx.scale(ps,ps);
+  const tail=REDUCED?-82:-125, wake=ctx.createLinearGradient(tail,0,-36,0);
+  wake.addColorStop(0,'rgba(85,191,255,0)'); wake.addColorStop(1,'#c6f5ff');
+  ctx.strokeStyle=wake; ctx.lineCap='round';
+  for(const offset of [-3,3]){
+    ctx.beginPath(); ctx.moveTo(-37,offset);
+    ctx.quadraticCurveTo(-72,offset,tail,offset*2-(REDUCED?0:p.vy*22));
+    ctx.globalAlpha=0.25; ctx.lineWidth=8; ctx.stroke();
+    ctx.globalAlpha=1; ctx.lineWidth=1.8; ctx.stroke();
+  }
+  ctx.shadowColor=!REDUCED&&S.flash>0?'#ffdc8c':'#65caff';
+  ctx.shadowBlur=DPR*(8+(REDUCED?0:12*S.flash));
+  // wings
+  ctx.fillStyle='#538bbd';
+  ctx.beginPath(); ctx.moveTo(-6,4); ctx.lineTo(-40,26); ctx.lineTo(-30,30); ctx.lineTo(8,12); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(2,-2); ctx.lineTo(-24,-24); ctx.lineTo(-14,-27); ctx.lineTo(14,-8); ctx.closePath(); ctx.fill();
+  // fuselage
+  const fg=ctx.createLinearGradient(0,-12,0,14);
+  fg.addColorStop(0,'#f2f6fb'); fg.addColorStop(0.55,'#b9cadd'); fg.addColorStop(1,'#6d87a5');
+  ctx.fillStyle=fg;
+  ctx.beginPath();
+  ctx.moveTo(46,0); ctx.quadraticCurveTo(30,-11,2,-10); ctx.lineTo(-34,-5);
+  ctx.lineTo(-44,-16); ctx.lineTo(-38,0); ctx.lineTo(-44,13); ctx.lineTo(-32,7);
+  ctx.lineTo(4,11); ctx.quadraticCurveTo(32,10,46,0); ctx.closePath(); ctx.fill();
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#e0532f'; ctx.fillRect(-14,-10,7,21);
+  ctx.fillStyle='#10233c';
+  ctx.beginPath(); ctx.ellipse(20,-5,11,5.2,-0.12,0,TAU); ctx.fill();
+  ctx.fillStyle='rgba(160,220,255,0.85)';
+  ctx.beginPath(); ctx.ellipse(23,-6.5,6,2.6,-0.12,0,TAU); ctx.fill();
+  // nav lights
+  ctx.fillStyle='#ff4d4d'; ctx.beginPath(); ctx.arc(-39,27,3,0,TAU); ctx.fill();
+  ctx.fillStyle='#3dff8a'; ctx.beginPath(); ctx.arc(-23,-25,3,0,TAU); ctx.fill();
+  ctx.restore();
+
+  for(const pt of S.parts){
+    ctx.globalAlpha=1-pt.t/pt.life; ctx.fillStyle=pt.color;
+    ctx.beginPath(); ctx.arc(pt.x,pt.y,pt.r,0,TAU); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+
+  // vignette
+  const vg=ctx.createRadialGradient(W/2,H/2,Math.min(W,H)*0.42,W/2,H/2,Math.max(W,H)*0.78);
+  vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(2,6,16,0.55)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,W,H);
+
+  drawHUD();
+  if(S.mode==='ready') drawReady();
+  if(S.mode==='over') drawOver();
+}
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(4,14,32,0.9)';
+  ctx.strokeStyle='rgba(120,190,240,0.35)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,12); ctx.fill(); ctx.stroke();
+}
+function drawHUD(){
+  if(S.mode!=='flying') return;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.save(); ctx.shadowColor='#020714'; ctx.shadowBlur=5*DPR;
+  ctx.fillStyle='#ffffff';
+  ctx.font='900 46px system-ui,sans-serif';
+  ctx.fillText(String(S.score), W/2, 35,W-28);
+  ctx.font='700 16px system-ui,sans-serif'; ctx.fillStyle='#eff8ff';
+  ctx.fillText('最佳 '+S.best+'   连击 x'+S.combo+'   双环连穿 '+S.chains, W/2, 73,W-28);
+  ctx.restore();
+  // chain timer
+  if(S.chainPair>=0){
+    const left=clamp((S.chainUntil-S.t)/2.2,0,1);
+    const width=Math.min(244,W-48);
+    panel(W/2-width/2-10,91,width+20,43);
+    ctx.fillStyle='#21465b'; ctx.fillRect(W/2-width/2,119,width,8);
+    ctx.fillStyle='#4de3ff'; ctx.fillRect(W/2-width/2,119,width*left,8);
+    ctx.fillStyle='#dffaff'; ctx.font='800 15px system-ui,sans-serif';
+    ctx.fillText('青环限时连穿  '+(left*2.2).toFixed(1)+'s', W/2, 106,width);
+  }
+  // wind
+  const wy=H-64, box=Math.min(184,(W-32)/2);
+  panel(12,wy-28,box,56);
+  ctx.textAlign='left';
+  ctx.font='800 16px system-ui,sans-serif';
+  const warn=S.windWarn>0;
+  ctx.fillStyle=warn?'#ffbf65':'#eff8ff';
+  ctx.fillText(warn?'阵风将至!':'侧风', 22, wy-11);
+  if(S.left!==S.right){
+    ctx.textAlign='right'; ctx.fillStyle='#83ffdc';
+    ctx.fillText(S.left?'← 修正':'修正 →',box+2,wy-11,box-94);
+    ctx.textAlign='left';
+  }
+  const wv=warn?(S.windNext||0):S.wind;
+  const dir=wv>0.03?'→':(wv<-0.03?'←':'·');
+  ctx.font='800 24px system-ui,sans-serif';
+  ctx.fillStyle=warn?'#ffb35c':'#9fd8ff';
+  ctx.fillText(dir, 26, wy+12);
+  ctx.fillStyle='rgba(140,200,255,0.25)'; ctx.fillRect(58,wy+6,box-58,9);
+  ctx.fillStyle=warn?'#ffb35c':'#4db8ff';
+  ctx.fillRect(58,wy+6,(box-58)*clamp(Math.abs(wv),0,1),9);
+  // instruments
+  panel(W-12-box,wy-28,box,56);
+  ctx.fillStyle='#eff8ff'; ctx.font='700 14px system-ui,sans-serif';
+  const alt=Math.round((1-S.plane.y)*320), spd=Math.round(118*S.speed), hdg=Math.round(360+((S.plane.x*24)%360))%360;
+  ctx.fillText('高度 '+alt+'m', W-box-2, wy-11,box-20);
+  ctx.fillText('速度 '+spd+'kt  航向 '+String(hdg).padStart(3,'0')+'°', W-box-2, wy+12,box-20);
+  if(S.msgT>0){
+    ctx.textAlign='center';
+    ctx.globalAlpha=clamp(S.msgT,0,1);
+    ctx.font='800 21px system-ui,sans-serif'; ctx.fillStyle='#ffe9a8';
+    ctx.fillText(S.msg, W/2, Math.max(156,H*0.20),W-28);
+    ctx.globalAlpha=1;
+  }
+}
+function drawReady(){
+  ctx.fillStyle='rgba(3,8,20,0.42)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle='#ffe9a8'; ctx.font='900 44px system-ui,sans-serif';
+  ctx.fillText('夜航灯塔', W/2, H*0.24);
+  ctx.fillStyle='rgba(220,238,255,0.95)'; ctx.font='700 16px system-ui,sans-serif';
+  ctx.fillText('LIGHTHOUSE RUN', W/2, H*0.24+40);
+  ctx.font='500 15.5px system-ui,sans-serif'; ctx.fillStyle='rgba(225,240,255,0.94)';
+  const lines=['按住俯冲 · 松开拉升','先穿金环，再于 2.2 秒内穿青环 = 双环连穿','阵风预警后用 A/D 或点屏幕左右修正航线'];
+  lines.forEach((s,i)=>ctx.fillText(s,W/2,H*0.37+i*Math.min(28,H*0.035),W-24));
+  const bw=Math.min(260,W-80), bx=W/2-bw/2, by=H*0.60;
+  ctx.fillStyle='#e8a33d'; ctx.beginPath(); ctx.roundRect(bx,by,bw,56,16); ctx.fill();
+  ctx.fillStyle='#201304'; ctx.font='900 21px system-ui,sans-serif';
+  ctx.fillText('开始夜航', W/2, by+29);
+  ctx.fillStyle='rgba(210,230,255,0.85)'; ctx.font='600 13px system-ui,sans-serif';
+  ctx.fillText('最佳 '+S.best+' · 空格/触摸开始', W/2, by+86);
+}
+function drawOver(){
+  ctx.fillStyle='rgba(3,8,20,0.5)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle='#ffffff'; ctx.font='900 38px system-ui,sans-serif';
+  ctx.fillText(S.msg||'航行结束', W/2, H*0.30);
+  ctx.font='800 30px system-ui,sans-serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('得分 '+S.score, W/2, H*0.30+58);
+  ctx.font='600 15px system-ui,sans-serif'; ctx.fillStyle='rgba(225,240,255,0.94)';
+  ctx.fillText('最佳 '+S.best+' · 双环连穿 '+S.chains+' 次 · 存活 '+S.t.toFixed(1)+' 秒', W/2, H*0.30+98);
+  const bw=Math.min(260,W-80), bx=W/2-bw/2, by=H*0.58;
+  ctx.fillStyle='#e8a33d'; ctx.beginPath(); ctx.roundRect(bx,by,bw,56,16); ctx.fill();
+  ctx.fillStyle='#201304'; ctx.font='900 21px system-ui,sans-serif';
+  ctx.fillText('再飞一次', W/2, by+29);
+}
+function pressStart(){
+  if(S.mode==='ready'){ reset(); return true; }
+  if(S.mode==='over' && S.deadT>0.45){ reset(); return true; }
+  return false;
+}
+const inputs=new Map();
+const keys={Space:'hold',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+function syncInputs(){
+  S.hold=S.left=S.right=false;
+  for(const action of inputs.values()) S[action]=true;
+}
+window.addEventListener('keydown',e=>{
+  if(!keys[e.code]) return;
+  e.preventDefault();
+  if(e.repeat) return;
+  if(e.code==='Space') pressStart();
+  inputs.set(e.code,keys[e.code]); syncInputs();
+});
+window.addEventListener('keyup',e=>{ if(inputs.delete(e.code)) syncInputs(); });
+window.addEventListener('blur',()=>{ inputs.clear(); syncInputs(); });
+cv.addEventListener('pointerdown',e=>{
+  e.preventDefault();
+  const started=pressStart();
+  cv.setPointerCapture(e.pointerId);
+  const x=e.clientX/W;
+  inputs.set(e.pointerId,started?'hold':x<0.28?'left':x>0.72?'right':'hold');
+  syncInputs();
+});
+function pointerEnd(e){
+  if(inputs.delete(e.pointerId)) syncInputs();
+}
+cv.addEventListener('lostpointercapture',pointerEnd);
+cv.addEventListener('pointerup',pointerEnd);
+cv.addEventListener('pointercancel',pointerEnd);
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+
+let last=performance.now();
+function frame(now){
+  const dt=clamp((now-last)/1000,0,0.05); last=now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
